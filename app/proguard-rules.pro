@@ -1,0 +1,4 @@
+-keep class com.google.i18n.phonenumbers.** { *; }
+-dontwarn com.google.errorprone.annotations.**
+-dontwarn javax.annotation.**
+-dontwarn org.checkerframework.**
