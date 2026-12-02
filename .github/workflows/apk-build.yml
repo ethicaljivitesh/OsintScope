@@ -76,6 +76,11 @@ jobs:
             echo "KEY_PASSWORD=$KP"
           } >> "$GITHUB_ENV"
 
+      - name: Check signing key exists
+        run: |
+          test -s "$KEYSTORE_PATH" || { echo "::error::Keystore missing"; exit 1; }
+          echo "Keystore OK, alias: $KEY_ALIAS"
+
       - name: Build release APK
         run: >
           gradle assembleRelease --no-daemon --stacktrace
@@ -84,14 +89,19 @@ jobs:
 
       - name: Verify signature
         run: |
-          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          ls -l app/build/outputs/apk/release/
+          APK=app/build/outputs/apk/release/app-release.apk
+          if [ ! -f "$APK" ]; then
+            echo "::error::Signed app-release.apk not found (only unsigned output). Signing config was not applied."
+            exit 1
+          fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
-          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/apksigner" verify --verbose --min-sdk-version 29 "$APK"
 
       - name: Package APK and checksum
         id: pack
         run: |
-          SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          SRC=app/build/outputs/apk/release/app-release.apk
           OUT="OsintScope-v${{ steps.ver.outputs.name }}.apk"
           cp "$SRC" "$OUT"
           sha256sum "$OUT" > "$OUT.sha256"
