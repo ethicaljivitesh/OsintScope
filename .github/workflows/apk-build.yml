@@ -1,17 +1,25 @@
-name: APK Build
+name: Release APK
 
 on:
   push:
-    branches: [ main, master ]
-  pull_request:
+    tags:
+      - 'v*'            # git tag v1.0.0 && git push origin v1.0.0
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version name (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write       # create the GitHub Release
 
 concurrency:
-  group: apk-build-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-apk-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  build:
+  release:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -29,21 +37,86 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Build debug APK
+      - name: Resolve version
+        id: ver
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            V="${GITHUB_REF_NAME#v}"
+          else
+            V="${{ github.event.inputs.version }}"
+          fi
+          echo "name=$V" >> "$GITHUB_OUTPUT"
+
+      # Uses your own keystore if the 4 secrets exist, otherwise creates a temporary one
+      # so the release APK is always signed and installable.
+      - name: Prepare signing key
+        env:
+          SECRET_KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SECRET_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          KS="$RUNNER_TEMP/release.jks"
+          if [ -n "$SECRET_KEYSTORE_BASE64" ] && [ -n "$SECRET_KEYSTORE_PASSWORD" ] && [ -n "$SECRET_KEY_ALIAS" ] && [ -n "$SECRET_KEY_PASSWORD" ]; then
+            echo "Using keystore from repository secrets"
+            echo "$SECRET_KEYSTORE_BASE64" | base64 -d > "$KS"
+            SP="$SECRET_KEYSTORE_PASSWORD"; KA="$SECRET_KEY_ALIAS"; KP="$SECRET_KEY_PASSWORD"
+          else
+            echo "::warning::No signing secrets found. Using a temporary keystore. Updates over an older install will fail because the key changes each run. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS and KEY_PASSWORD for a permanent key."
+            SP="$(openssl rand -hex 16)"; KP="$SP"; KA="osint"
+            echo "::add-mask::$SP"
+            keytool -genkeypair -v -keystore "$KS" -storepass "$SP" -keypass "$KP" \
+              -alias "$KA" -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=OSINT Scope, O=OSINT Scope, C=IN"
+          fi
+          {
+            echo "KEYSTORE_PATH=$KS"
+            echo "KEYSTORE_PASSWORD=$SP"
+            echo "KEY_ALIAS=$KA"
+            echo "KEY_PASSWORD=$KP"
+          } >> "$GITHUB_ENV"
+
+      - name: Build release APK
         run: >
-          gradle assembleDebug --no-daemon --stacktrace
+          gradle assembleRelease --no-daemon --stacktrace
+          -PappVersionName=${{ steps.ver.outputs.name }}
           -PappVersionCode=${{ github.run_number }}
 
-      - name: Rename APK
+      - name: Verify signature
         run: |
-          mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/OsintScope-debug-build${{ github.run_number }}.apk"
-          sha256sum dist/*.apk
+          APK=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BT/apksigner" verify --verbose "$APK"
 
-      - name: Upload APK
+      - name: Package APK and checksum
+        id: pack
+        run: |
+          SRC=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          OUT="OsintScope-v${{ steps.ver.outputs.name }}.apk"
+          cp "$SRC" "$OUT"
+          sha256sum "$OUT" > "$OUT.sha256"
+          cat "$OUT.sha256"
+          echo "apk=$OUT" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OsintScope-debug-apk
-          path: dist/*.apk
+          name: OsintScope-release-apk
+          path: |
+            ${{ steps.pack.outputs.apk }}
+            ${{ steps.pack.outputs.apk }}.sha256
           if-no-files-found: error
-          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'push' && github.ref_name || format('v{0}', steps.ver.outputs.name) }}
+          name: OSINT Scope v${{ steps.ver.outputs.name }}
+          generate_release_notes: true
+          files: |
+            ${{ steps.pack.outputs.apk }}
+            ${{ steps.pack.outputs.apk }}.sha256
+
+      - name: Remove keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
